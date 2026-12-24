@@ -41,6 +41,7 @@ const wchar_t* const kSpeedLabels[5] = {L"بطيء جدًا", L"بطيء", L"ع�
 
 struct VoiceEntry {
     std::wstring name;
+    std::wstring language;  // raw Language attribute, printed by --list-voices
     bool enUs;
     ISpObjectToken* token;  // owned, released in FreeVoices
 };
@@ -69,6 +70,26 @@ std::wstring Hex(unsigned long value) {
     wchar_t buf[16];
     wsprintfW(buf, L"0x%08lX", value);
     return std::wstring(buf);
+}
+
+// True when the token is an English (United States) voice.
+//
+// The Language attribute is a hex LCID, but not every voice fills in the
+// sublanguage (some carry just "9" for English), so the description is the
+// fallback: it spells the language out, for example
+// "Microsoft Anna - English (United States)".
+bool LooksEnglishUnitedStates(const std::wstring& name, const std::wstring& language) {
+    if (!language.empty()) {
+        unsigned long lcid = wcstoul(language.c_str(), nullptr, 16);
+        unsigned long primary = lcid & 0x3FF;
+        if ((primary & 0xFF) == 0x09) {  // LANG_ENGLISH
+            unsigned long sub = (primary >> 10) & 0x3F;
+            if (sub == 0x01 || sub == 0x00) return true;  // en-US, or English with no sublanguage
+        }
+    }
+    return name.find(L"English (United States)") != std::wstring::npos ||
+           name.find(L"United States") != std::wstring::npos ||
+           name.find(L"en-US") != std::wstring::npos;
 }
 
 // Reads a string value under the token's Attributes key.
@@ -126,11 +147,11 @@ HRESULT EnumerateVoices(std::vector<VoiceEntry>& out) {
 
         // Language is a hex LCID list, for example "409" for en-US.
         std::wstring language = TokenAttribute(token, L"Language");
-        unsigned long lcid = language.empty() ? 0 : wcstoul(language.c_str(), nullptr, 16);
 
         VoiceEntry entry;
         entry.name = name;
-        entry.enUs = ((lcid & 0x3FF) == 0x409);
+        entry.language = language;
+        entry.enUs = LooksEnglishUnitedStates(name, language);
         entry.token = token;
         out.push_back(entry);
     }
@@ -191,6 +212,9 @@ int RunListVoices() {
     for (size_t i = 0; i < voices.size(); ++i) {
         report += L"- ";
         report += voices[i].name;
+        report += L" [language=";
+        report += voices[i].language.empty() ? L"(none)" : voices[i].language;
+        report += L"]";
         report += voices[i].enUs ? L" [en-US]\n" : L" [not en-US]\n";
     }
 
