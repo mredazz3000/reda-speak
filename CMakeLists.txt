@@ -21,9 +21,10 @@ if(REDA_BUNDLED)
     target_sources(reda-speak PRIVATE src/piper_engine.cpp)
     target_compile_definitions(reda-speak PRIVATE PIPER_ENABLED)
     target_include_directories(reda-speak PRIVATE "${PIPER_INCLUDE_DIR}")
-    target_link_libraries(reda-speak PRIVATE
-        "${PIPER_LIB_DIR}/libpiper.lib"
-        "${PIPER_LIB_DIR}/onnxruntime.lib")
+    # libpiper installs piper.lib/piper.dll (project name "piper") next to
+    # onnxruntime.lib; glob them so a rename upstream cannot break the link.
+    file(GLOB PIPER_LIBS "${PIPER_LIB_DIR}/*.lib")
+    target_link_libraries(reda-speak PRIVATE ${PIPER_LIBS})
 else()
     # Static CRT (/MT): no VCRUNTIME140.dll to copy next to it on Windows 7.
     set_property(TARGET reda-speak PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded")
