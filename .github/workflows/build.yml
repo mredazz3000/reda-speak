@@ -1,0 +1,87 @@
+name: Build Windows exe
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  TAG: v1.0.0
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure (32-bit x86)
+        run: cmake -S . -B build -A Win32
+
+      - name: Build
+        run: cmake --build build --config Release
+
+      # Runs the exe on real Windows with --list-voices. This is the part most
+      # likely to break (COM + SAPI token enumeration), so it is checked here.
+      - name: Smoke test - enumerate the SAPI voices
+        shell: pwsh
+        run: |
+          $exe = "build\Release\reda-speak.exe"
+          if (-not (Test-Path $exe)) { throw "the exe was not built" }
+          Start-Process -FilePath (Resolve-Path $exe) -ArgumentList '--list-voices' -NoNewWindow -Wait -RedirectStandardOutput voices.txt -RedirectStandardError voices.err.txt
+          $text = Get-Content voices.txt -Raw
+          Write-Host $text
+          if (Test-Path voices.err.txt) { Get-Content voices.err.txt }
+          if ($text -notmatch 'sapi:\s*ok') { throw "SAPI did not initialise on the runner" }
+          if ($text -notmatch 'voices:\s*\d+') { throw "the voice count line is missing" }
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value @("### SAPI smoke test (--list-voices)", "", '```', $text.Trim(), '```')
+
+      - name: Verify the exe is 32-bit (PE machine 0x014C)
+        shell: pwsh
+        run: |
+          $exe = "build\Release\reda-speak.exe"
+          $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path $exe))
+          $peOffset = [BitConverter]::ToInt32($bytes, 0x3C)
+          $machine = [BitConverter]::ToUInt16($bytes, $peOffset + 4)
+          Write-Host ("PE machine: 0x{0:X4}" -f $machine)
+          if ($machine -ne 0x14C) { throw ("not a 32-bit x86 image: 0x{0:X4}" -f $machine) }
+
+      - name: Check the DLL dependencies are system DLLs only
+        shell: pwsh
+        run: |
+          $exe = "build\Release\reda-speak.exe"
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -property installationPath
+          $dumpbin = Get-ChildItem "$vsPath\VC\Tools\MSVC\*\bin\Hostx64\x86\dumpbin.exe" | Select-Object -First 1
+          if (-not $dumpbin) { throw "dumpbin not found" }
+          $deps = & $dumpbin.FullName /nologo /dependents $exe | Out-String
+          Write-Host $deps
+          $bad = $deps -split "`r?`n" | Where-Object { $_ -match '(?i)(VCRUNTIME|MSVCP|ucrtbase|api-ms-win-crt)' }
+          if ($bad) { throw "the exe depends on a non-system runtime DLL: $bad" }
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value @("### DLL dependencies", "", '```', $deps.Trim(), '```')
+
+      - name: Record the exe size and sha256
+        shell: pwsh
+        run: |
+          $exe = "build\Release\reda-speak.exe"
+          $item = Get-Item $exe
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
+          Write-Host ("size: {0} bytes" -f $item.Length)
+          Write-Host ("sha256: {0}" -f $hash)
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value @("### exe", "", "- size: $($item.Length) bytes", "- sha256: ``$hash``")
+
+      - name: Publish the exe as a release asset
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $exe = "build\Release\reda-speak.exe"
+          gh release view $env:TAG 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $env:TAG --title "رضا $env:TAG" --notes "برنامج رضا للنطق: اكتب جملة إنجليزي واسمعها. Windows 7 32-bit، ملف واحد، مش محتاج تثبيت."
+          }
+          gh release upload $env:TAG $exe --clobber
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value @("### Release", "", "- Tag: $env:TAG at $env:GITHUB_SHA", "- Asset: reda-speak.exe")
