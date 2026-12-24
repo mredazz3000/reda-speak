@@ -26,6 +26,10 @@
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "advapi32.lib")
 
+#ifdef PIPER_ENABLED
+#include "piper_engine.h"
+#endif
+
 namespace {
 
 const wchar_t* const kAppTitle = L"رضا — انطق الإنجليزية";
@@ -49,6 +53,14 @@ struct VoiceEntry {
 ISpVoice* g_voice = nullptr;
 std::vector<VoiceEntry> g_voices;
 
+// What each item in the voice picker means: 0 = a voice bundled inside the
+// program (Piper), 1 = a voice installed in Windows (SAPI).
+std::vector<int> g_pickKind;
+std::vector<int> g_pickIndex;
+#ifdef PIPER_ENABLED
+std::wstring g_bundledError;
+#endif
+
 HWND g_edit = nullptr;
 HWND g_voiceCombo = nullptr;
 HWND g_speedCombo = nullptr;
@@ -64,6 +76,15 @@ void FreeVoices() {
         if (g_voices[i].token) g_voices[i].token->Release();
     }
     g_voices.clear();
+}
+
+std::wstring ExeDirectory() {
+    wchar_t buffer[MAX_PATH] = {0};
+    DWORD length = GetModuleFileNameW(nullptr, buffer, MAX_PATH);
+    if (length == 0) return std::wstring();
+    std::wstring path(buffer, length);
+    const size_t slash = path.find_last_of(L"\\/");
+    return slash == std::wstring::npos ? std::wstring() : path.substr(0, slash);
 }
 
 std::wstring Hex(unsigned long value) {
@@ -176,6 +197,64 @@ void WriteToStdout(const std::wstring& text) {
     DWORD written = 0;
     WriteFile(handle, utf8.data(), static_cast<DWORD>(utf8.size()), &written, nullptr);
 }
+
+#ifdef PIPER_ENABLED
+// Headless synthesis for the smoke test: --say-bundled <index> <out.wav> <text>
+int RunSayBundled(const std::wstring& commandLine) {
+    const std::wstring flag = L"--say-bundled";
+    std::wstring rest = commandLine.substr(commandLine.find(flag) + flag.size());
+    while (!rest.empty() && rest[0] == L' ') rest = rest.substr(1);
+
+    const size_t firstSpace = rest.find(L' ');
+    if (firstSpace == std::wstring::npos) {
+        WriteToStdout(L"usage: --say-bundled <voiceIndex> <out.wav> <text>\n");
+        return 2;
+    }
+    const int index = _wtoi(rest.substr(0, firstSpace).c_str());
+    rest = rest.substr(firstSpace + 1);
+
+    std::wstring out;
+    if (!rest.empty() && rest[0] == L'"') {
+        const size_t close = rest.find(L'"', 1);
+        if (close == std::wstring::npos) return 2;
+        out = rest.substr(1, close - 1);
+        rest = rest.substr(close + 1);
+    } else {
+        const size_t space = rest.find(L' ');
+        out = rest.substr(0, space);
+        rest = space == std::wstring::npos ? std::wstring() : rest.substr(space + 1);
+    }
+    while (!rest.empty() && rest[0] == L' ') rest = rest.substr(1);
+
+    std::wstring error;
+    if (!BundledInit(ExeDirectory(), error)) {
+        std::wstring message = L"bundled init failed: ";
+        message += error;
+        message += L"\n";
+        WriteToStdout(message);
+        return 2;
+    }
+    if (!BundledWriteWav(index, rest, 100, out, error)) {
+        std::wstring message = L"synthesis failed: ";
+        message += error;
+        message += L"\n";
+        WriteToStdout(message);
+        return 2;
+    }
+    LARGE_INTEGER bytes = {};
+    HANDLE file = CreateFileW(out.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                              0, nullptr);
+    if (file != INVALID_HANDLE_VALUE) {
+        GetFileSizeEx(file, &bytes);
+        CloseHandle(file);
+    }
+    wchar_t line[160];
+    wsprintfW(line, L"ok: voice %d wrote %lld bytes of audio to %s\n", index,
+              static_cast<long long>(bytes.QuadPart), out.c_str());
+    WriteToStdout(line);
+    return 0;
+}
+#endif
 
 // Headless smoke test: enumerates the SAPI voices and prints them.
 // Exit codes: 0 the voice path ran, 2 the SAPI voice path failed.
@@ -318,37 +397,57 @@ void SetNote(const std::wstring& text) {
 
 void FillVoiceCombo() {
     SendMessageW(g_voiceCombo, CB_RESETCONTENT, 0, 0);
-    for (size_t i = 0; i < g_voices.size(); ++i) {
-        std::wstring label = g_voices[i].name;
-        label += g_voices[i].enUs ? L"  ✓ إنجليزي أمريكي" : L"";
+    g_pickKind.clear();
+    g_pickIndex.clear();
+
+    int firstBundled = -1;
+#ifdef PIPER_ENABLED
+    const std::vector<BundledVoice>& bundled = BundledVoiceList();
+    for (size_t i = 0; i < bundled.size(); ++i) {
+        std::wstring label = L"مدمج · " + bundled[i].label;
         SendMessageW(g_voiceCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
+        g_pickKind.push_back(0);
+        g_pickIndex.push_back(static_cast<int>(i));
+        if (firstBundled < 0) firstBundled = static_cast<int>(g_pickKind.size()) - 1;
     }
+#endif
 
-    int enUsCount = 0;
     int firstEnUs = -1;
+    int enUsCount = 0;
     for (size_t i = 0; i < g_voices.size(); ++i) {
+        std::wstring label = L"ويندوز · " + g_voices[i].name;
         if (g_voices[i].enUs) {
+            label += L"  (إنجليزي أمريكي)";
             ++enUsCount;
-            if (firstEnUs < 0) firstEnUs = static_cast<int>(i);
         }
+        SendMessageW(g_voiceCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
+        g_pickKind.push_back(1);
+        g_pickIndex.push_back(static_cast<int>(i));
+        if (g_voices[i].enUs && firstEnUs < 0) firstEnUs = static_cast<int>(g_pickKind.size()) - 1;
     }
 
-    int wanted = firstEnUs >= 0 ? firstEnUs : 0;
+    int wanted = firstBundled >= 0 ? firstBundled : (firstEnUs >= 0 ? firstEnUs : 0);
     DWORD saved = LoadDword(L"Voice", static_cast<DWORD>(wanted));
-    if (saved < g_voices.size()) wanted = static_cast<int>(saved);
+    if (saved < g_pickKind.size()) wanted = static_cast<int>(saved);
     SendMessageW(g_voiceCombo, CB_SETCURSEL, static_cast<WPARAM>(wanted), 0);
 
-    if (g_voices.empty()) {
-        SetNote(L"مفيش أي صوت SAPI متثبت على الجهاز، فمش هينفع ينطق. "
-                L"اتأكد إن مكوّن Speech متثبت في الويندوز.");
+    if (g_pickKind.empty()) {
+        SetNote(L"مفيش أي صوت متاح: لا صوت مدمج جنب البرنامج ولا صوت في ويندوز. "
+                L"اتأكد إن مجلد voices موجود جنب البرنامج.");
+    } else if (firstBundled >= 0) {
+        SetNote(L"الأصوات المدمجة جوّه البرنامج ومش محتاجة أي حاجة من ويندوز. "
+                L"والأصوات اللي تحت بعلامة «ويندوز» هي اللي متثبتة على الجهاز (زي Anna) — "
+                L"قارن بينهم واختار اللي يعجبك.");
     } else if (enUsCount == 1) {
-        SetNote(L"الجهاز فيه صوت إنجليزي أمريكي واحد بس. عايز أصوات أكتر؟ "
-                L"Control Panel ← Speech Recognition ← Text to Speech ← Voice selection، "
-                L"ونزّل أصوات مايكروسوفت المجانية (Microsoft Speech Platform).");
+        SetNote(L"الجهاز فيه صوت إنجليزي أمريكي واحد بس. "
+                L"Control Panel ← Speech Recognition ← Text to Speech ← Voice selection.");
     } else {
         SetNote(L"لو الصوت مش واضح أو عايز أصوات تانية: "
                 L"Control Panel ← Speech Recognition ← Text to Speech ← Voice selection.");
     }
+#ifdef PIPER_ENABLED
+    if (firstBundled < 0 && !g_bundledError.empty()) SetStatus(g_bundledError);
+#endif
 }
 
 void ApplyVoiceAndRate() {
@@ -363,10 +462,6 @@ void ApplyVoiceAndRate() {
 }
 
 void PlaySentence() {
-    if (!g_voice) {
-        MessageBoxW(nullptr, L"مفيش محرك نطق متاح على الجهاز.", kAppTitle, MB_ICONERROR | MB_OK);
-        return;
-    }
     int length = GetWindowTextLengthW(g_edit);
     if (length <= 0) {
         SetStatus(L"اكتب أو الزق جملة إنجليزي الأول.");
@@ -377,6 +472,30 @@ void PlaySentence() {
     GetWindowTextW(g_edit, &text[0], length + 1);
     text.resize(static_cast<size_t>(length));
 
+    int item = static_cast<int>(SendMessageW(g_voiceCombo, CB_GETCURSEL, 0, 0));
+    int speed = static_cast<int>(SendMessageW(g_speedCombo, CB_GETCURSEL, 0, 0));
+    if (speed < 0 || speed > 4) speed = 2;
+
+#ifdef PIPER_ENABLED
+    if (item >= 0 && static_cast<size_t>(item) < g_pickKind.size() && g_pickKind[item] == 0) {
+        // Same five steps, mapped to Piper's length scale: slower = longer.
+        static const int kLengthPercent[5] = {70, 85, 100, 118, 140};
+        std::wstring error;
+        if (!BundledSpeak(g_pickIndex[item], text, kLengthPercent[speed], error)) {
+            SetStatus(error);
+            MessageBoxW(nullptr, error.c_str(), kAppTitle, MB_ICONERROR | MB_OK);
+            return;
+        }
+        SetStatus(L"بينطق… (صوت مدمج)");
+        SaveSettings();
+        return;
+    }
+#endif
+
+    if (!g_voice) {
+        MessageBoxW(nullptr, L"مفيش محرك نطق متاح على الجهاز.", kAppTitle, MB_ICONERROR | MB_OK);
+        return;
+    }
     ApplyVoiceAndRate();
     HRESULT hr = g_voice->Speak(text.c_str(), SPF_ASYNC, nullptr);
     if (FAILED(hr)) {
@@ -391,7 +510,13 @@ void PlaySentence() {
 }
 
 void StopSpeaking() {
-    if (!g_voice) return;
+#ifdef PIPER_ENABLED
+    BundledStop();
+#endif
+    if (!g_voice) {
+        SetStatus(L"وقّف.");
+        return;
+    }
     g_voice->Speak(nullptr, SPF_ASYNC | SPF_PURGEBEFORESPEAK, nullptr);
     SetStatus(L"وقّف.");
 }
@@ -505,6 +630,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
             return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_BTNFACE));
         }
         case WM_CLOSE:
+#ifdef PIPER_ENABLED
+            BundledStop();
+#endif
             SaveSettings();
             DestroyWindow(hwnd);
             return 0;
@@ -524,6 +652,12 @@ int RunWindowed(HINSTANCE instance, int showCommand) {
                                   reinterpret_cast<void**>(&g_voice));
     std::vector<VoiceEntry> voices;
     HRESULT voicesHr = EnumerateVoices(voices);
+
+#ifdef PIPER_ENABLED
+    if (!BundledInit(ExeDirectory(), g_bundledError)) {
+        g_bundledError = L"الأصوات المدمجة مش متاحة: " + g_bundledError;
+    }
+#endif
 
     WNDCLASSEXW wc = {};
     wc.cbSize = sizeof(wc);
@@ -576,6 +710,14 @@ int RunWindowed(HINSTANCE instance, int showCommand) {
 }  // namespace
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int showCommand) {
+    if (commandLine && wcsstr(commandLine, L"--say-bundled") != nullptr) {
+#ifdef PIPER_ENABLED
+        return RunSayBundled(commandLine);
+#else
+        WriteToStdout(L"this build has no bundled voices\n");
+        return 3;
+#endif
+    }
     if (commandLine && wcsstr(commandLine, L"--list-voices") != nullptr) {
         return RunListVoices();
     }
