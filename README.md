@@ -11,6 +11,18 @@
 
 من صفحة [Releases](../../releases/latest): نزّل `reda-speak.exe` وشغّله بالدبل كليك.
 
+## النسخة اللي بأصوات جوّه البرنامج
+
+في صفحة [Releases](../../releases/latest) فيه كمان `reda-speak-bundled.zip` (v1.1.1 وأحدث).
+فك الضغط وشغّل `reda-speak.exe` من جوّه المجلد — مفيش تثبيت ومفيش إنترنت. دي محتاجة ويندوز 64-bit.
+
+جوّاها صوتين إنجليزي أمريكي، بياناتهم ملكية عامة (public domain) واتدربوا من الأول:
+
+- `en_US-ljspeech-medium` — من LJ Speech Dataset، صوت ست.
+- `en_US-norman-medium` — من تسجيلات LibriVox، صوت راجل.
+
+كل صوت معاه ملف `MODEL_CARD` بتاعه جوّه مجلد `voices`. البرنامج كله GPL-3.0 لأن بيربط Piper و espeak-ng — التفاصيل في `NOTICE.txt` و `COPYING`.
+
 ## أصوات أكتر
 
 ويندوز 7 بيجي بصوت إنجليزي أمريكي واحد بس (Microsoft Anna). لو عايز أصوات تانية:

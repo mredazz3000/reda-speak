@@ -23,8 +23,18 @@ It is built from these components:
 
 5. Voice models from rhasspy/piper-voices (https://huggingface.co/rhasspy/piper-voices).
    Each voice carries its own MODEL_CARD file inside the voices folder; read it
-   for that voice's training data and licence terms. Voices shipped:
-   en_US-lessac-medium, en_US-ryan-medium, en_US-amy-medium.
+   for that voice's training data and licence terms. Voices shipped, both built
+   from public-domain recordings and trained from scratch:
+
+   - en_US-ljspeech-medium - LJ Speech dataset (https://keithito.com/LJ-Speech-Dataset/),
+     public domain. US English, female, one speaker.
+   - en_US-norman-medium - LibriVox recordings (https://librivox.org), public domain.
+     US English, male, one speaker.
+
+   No voice trained on research-only or non-commercial data is included. The
+   voices in the earlier v1.1.0 bundle (lessac, ryan, amy) are not redistributed
+   here: lessac's Blizzard 2013 data forbids any commercial use, ryan's data is
+   CC BY-NC-SA 4.0, and amy's card states no licence.
 
 No network access is used at runtime. Nothing is installed: the program is a
 folder that is unzipped and run.
