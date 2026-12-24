@@ -31,20 +31,20 @@ jobs:
         shell: pwsh
         run: |
           $ort = (Get-ChildItem -Path ortx -Directory | Select-Object -First 1).FullName
-          cmake -S piper/libpiper -B pbuild -A x64 "-DONNXRUNTIME_DIR=$ort" "-DCMAKE_INSTALL_PREFIX=$PWD/pinstall"
+          cmake -S piper/libpiper -B pbuild -A x64 "-DONNXRUNTIME_DIR=$ort"
           if ($LASTEXITCODE -ne 0) { throw "libpiper configure failed" }
           cmake --build pbuild --config Release
           if ($LASTEXITCODE -ne 0) { throw "libpiper build failed" }
-          cmake --install pbuild --config Release
-          if ($LASTEXITCODE -ne 0) { throw "libpiper install failed" }
-          Get-ChildItem pinstall -Recurse -Include *.dll,*.exe | Select-Object -First 20 FullName
-          Get-ChildItem pinstall\share -ErrorAction SilentlyContinue | Select-Object Name
+          # No cmake --install: its rules fail here, and the build tree has
+          # everything we need (Release\*.lib, Release\*.dll, espeak data).
+          Get-ChildItem pbuild\Release -Include *.lib,*.dll,*.exe -Recurse | Select-Object Name, Length
+          Get-ChildItem pbuild\espeak_ng-install\share -ErrorAction SilentlyContinue | Select-Object Name
           exit 0
 
       - name: Build رضا with the bundled engine (x64)
         shell: pwsh
         run: |
-          cmake -S . -B bbuild -A x64 -DREDA_BUNDLED=ON "-DPIPER_INCLUDE_DIR=$PWD/pinstall/include" "-DPIPER_LIB_DIR=$PWD/pinstall/lib"
+          cmake -S . -B bbuild -A x64 -DREDA_BUNDLED=ON "-DPIPER_INCLUDE_DIR=$PWD/piper/libpiper/include" "-DPIPER_LIB_DIR=$PWD/pbuild/Release"
           if ($LASTEXITCODE -ne 0) { throw "app configure failed" }
           cmake --build bbuild --config Release
           if ($LASTEXITCODE -ne 0) { throw "app build failed" }
@@ -71,10 +71,9 @@ jobs:
         shell: pwsh
         run: |
           Copy-Item bbuild\Release\reda-speak.exe dist\
-          Copy-Item pinstall\bin\libpiper.dll dist\
-          Copy-Item pinstall\bin\*.dll dist\ -ErrorAction SilentlyContinue
+          Copy-Item pbuild\Release\*.dll dist\ -ErrorAction SilentlyContinue
           Copy-Item (Get-ChildItem -Path ortx -Recurse -Filter onnxruntime.dll | Select-Object -First 1).FullName dist\
-          Copy-Item pinstall\share\espeak-ng-data dist\espeak-ng-data -Recurse
+          Copy-Item pbuild\espeak_ng-install\share\espeak-ng-data dist\espeak-ng-data -Recurse
           Copy-Item COPYING, NOTICE.txt, README.md dist\
           # App-local VC runtime + UCRT, so the folder needs nothing installed.
           $redist = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\2022\Enterprise\VC\Redist\MSVC"
