@@ -7,7 +7,7 @@ permissions:
   contents: write
 
 env:
-  TAG: v1.1.0
+  TAG: v1.1.1
 
 jobs:
   build:
@@ -50,15 +50,17 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "app build failed" }
           exit 0
 
-      - name: Get three US voices
+      - name: Get two public-domain US voices
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist\voices | Out-Null
           $base = "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US"
+          # Only voices whose MODEL_CARD states a public-domain dataset trained
+          # from scratch. lessac (Blizzard 2013, research-only), ryan
+          # (CC BY-NC-SA) and amy (no licence stated) are not redistributable.
           $voices = @(
-            @{ dir = "lessac/medium"; name = "en_US-lessac-medium" },
-            @{ dir = "ryan/medium";   name = "en_US-ryan-medium" },
-            @{ dir = "amy/medium";    name = "en_US-amy-medium" }
+            @{ dir = "ljspeech/medium"; name = "en_US-ljspeech-medium" },
+            @{ dir = "norman/medium";   name = "en_US-norman-medium" }
           )
           foreach ($v in $voices) {
             Invoke-WebRequest -Uri "$base/$($v.dir)/$($v.name).onnx" -OutFile "dist\voices\$($v.name).onnx"
@@ -91,23 +93,29 @@ jobs:
           $total = (Get-ChildItem dist -Recurse -File | Measure-Object -Property Length -Sum).Sum
           Write-Host ("dist total: {0:N0} bytes" -f $total)
 
-      - name: Smoke test - synthesize a wav with a bundled voice
+      - name: Smoke test - synthesize a wav with every bundled voice
         shell: pwsh
         run: |
           # A GUI-subsystem exe returns to PowerShell immediately, so wait on it
           # explicitly and keep its own message.
           $exe = (Resolve-Path 'dist\reda-speak.exe').Path
-          $wavPath = Join-Path $PWD 'out.wav'
-          $argline = '--say-bundled 0 "' + $wavPath + '" "This is a test of the bundled voice."'
-          $proc = Start-Process -FilePath $exe -ArgumentList $argline -NoNewWindow -Wait -PassThru -RedirectStandardOutput smoke.txt -RedirectStandardError smoke.err.txt
-          Get-Content smoke.txt -ErrorAction SilentlyContinue
-          Get-Content smoke.err.txt -ErrorAction SilentlyContinue
-          Write-Host "smoke exit code: $($proc.ExitCode)"
-          if (-not (Test-Path $wavPath)) { throw "no wav was produced (exit $($proc.ExitCode))" }
-          $wav = Get-Item $wavPath
-          Write-Host ("wav bytes: {0:N0}" -f $wav.Length)
-          if ($wav.Length -lt 20000) { throw "the wav is too small to be real speech" }
-          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value @("### bundled smoke test","", "- voices found: " + (Get-ChildItem dist\voices -Filter *.onnx).Count, "- wav bytes: $($wav.Length)")
+          $models = @(Get-ChildItem dist\voices -Filter *.onnx | Sort-Object Name)
+          if ($models.Count -ne 2) { throw "expected 2 bundled voices, found $($models.Count)" }
+          $lines = @("### bundled smoke test", "", "- voices found: " + $models.Count)
+          for ($i = 0; $i -lt $models.Count; $i++) {
+            $wavPath = Join-Path $PWD ("out-{0}.wav" -f $i)
+            $argline = '--say-bundled ' + $i + ' "' + $wavPath + '" "This is a test of the bundled voice."'
+            $proc = Start-Process -FilePath $exe -ArgumentList $argline -NoNewWindow -Wait -PassThru -RedirectStandardOutput ("smoke-{0}.txt" -f $i) -RedirectStandardError ("smoke-{0}.err.txt" -f $i)
+            Get-Content ("smoke-{0}.txt" -f $i) -ErrorAction SilentlyContinue
+            Get-Content ("smoke-{0}.err.txt" -f $i) -ErrorAction SilentlyContinue
+            Write-Host ("voice {0} ({1}) exit code: {2}" -f $i, $models[$i].Name, $proc.ExitCode)
+            if (-not (Test-Path $wavPath)) { throw ("voice {0} produced no wav (exit {1})" -f $models[$i].Name, $proc.ExitCode) }
+            $wav = Get-Item $wavPath
+            Write-Host ("wav bytes for {0}: {1:N0}" -f $models[$i].Name, $wav.Length)
+            if ($wav.Length -lt 20000) { throw ("the wav from {0} is too small to be real speech" -f $models[$i].Name) }
+            $lines += ("- wav {0}: {1} bytes" -f $models[$i].Name, $wav.Length)
+          }
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $lines
 
       - name: Zip, hash, publish
         shell: pwsh
@@ -122,6 +130,6 @@ jobs:
           Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value @("### release","", "- zip bytes: $($zip.Length)", "- sha256: ``$hash``", "- tag: $env:TAG at $env:GITHUB_SHA")
           gh release view $env:TAG 2>$null
           if ($LASTEXITCODE -ne 0) {
-            gh release create $env:TAG --title "رضا $env:TAG — أصوات مدمجة" --notes "أصوات نيرال جوّه البرنامج (Piper). فك الضغط وشغّل reda-speak.exe من جوّه المجلد. Windows 7 64-bit أو أحدث."
+            gh release create $env:TAG --title "رضا $env:TAG — أصوات مدمجة" --notes "أصوات نيرال جوّه البرنامج (Piper) — صوتين إنجليزي أمريكي، بياناتهم ملكية عامة (LJ Speech و LibriVox). فك الضغط وشغّل reda-speak.exe من جوّه المجلد. Windows 7 64-bit أو أحدث. استخدم النسخة دي بدل v1.1.0."
           }
           gh release upload $env:TAG reda-speak-bundled.zip --clobber
