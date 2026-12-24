@@ -1,0 +1,30 @@
+رضا — انطق الإنجليزية / reda-speak
+==================================
+
+This program is free software under the GNU General Public License, version 3
+or later. See COPYING.
+
+It is built from these components:
+
+1. reda-speak itself (src/) — GPL-3.0-or-later, because it links the components
+   below. Source: https://github.com/mredazz3000/reda-speak
+
+2. Piper (libpiper, https://github.com/OHF-Voice/piper1-gpl) — GPL-3.0.
+   A neural text-to-speech engine. Used unmodified except for two call sites
+   changed at build time by scripts/patch_libpiper.py so it compiles against
+   onnxruntime 1.11.1; that modification is marked there and in the code.
+
+3. espeak-ng (https://github.com/espeak-ng/espeak-ng) — GPL-3.0.
+   Turns written text into phonemes for Piper. Built from source by libpiper.
+
+4. onnxruntime 1.11.1 (https://github.com/microsoft/onnxruntime) — MIT.
+   Runs the voice models. Chosen because it is the last official Microsoft
+   release that runs on Windows 7.
+
+5. Voice models from rhasspy/piper-voices (https://huggingface.co/rhasspy/piper-voices).
+   Each voice carries its own MODEL_CARD file inside the voices folder; read it
+   for that voice's training data and licence terms. Voices shipped:
+   en_US-lessac-medium, en_US-ryan-medium, en_US-amy-medium.
+
+No network access is used at runtime. Nothing is installed: the program is a
+folder that is unzipped and run.
