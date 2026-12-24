@@ -77,11 +77,17 @@ jobs:
           Copy-Item pbuild\espeak_ng-install\share\espeak-ng-data dist\espeak-ng-data -Recurse
           Copy-Item COPYING, NOTICE.txt, README.md dist\
           # App-local VC runtime + UCRT, so the folder needs nothing installed.
-          $redist = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\2022\Enterprise\VC\Redist\MSVC"
-          $crt = Get-ChildItem "$redist\*\x64\Microsoft.VC143.CRT\*.dll" -ErrorAction SilentlyContinue | Select-Object -First 10
-          if ($crt) { $crt | ForEach-Object { Copy-Item $_.FullName dist\ } }
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -property installationPath
+          $crt = Get-ChildItem "$vs\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT\*.dll" -ErrorAction SilentlyContinue
+          if (-not $crt) { throw "no VC redist DLLs found under $vs" }
+          $crt | ForEach-Object { Copy-Item $_.FullName dist\ }
+          Write-Host ("CRT DLLs copied: " + (($crt | ForEach-Object { $_.Name }) -join ", "))
           $sdkUcrt = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\Redist\*\ucrt\DLLs\x64\*.dll" -ErrorAction SilentlyContinue | Select-Object -First 60
           if ($sdkUcrt) { $sdkUcrt | ForEach-Object { Copy-Item $_.FullName dist\ } }
+          foreach ($needed in @("msvcp140.dll", "vcruntime140.dll")) {
+            if (-not (Test-Path (Join-Path "dist" $needed))) { throw "$needed is missing from the folder" }
+          }
           Get-ChildItem dist | Select-Object Name, Length
           $total = (Get-ChildItem dist -Recurse -File | Measure-Object -Property Length -Sum).Sum
           Write-Host ("dist total: {0:N0} bytes" -f $total)
