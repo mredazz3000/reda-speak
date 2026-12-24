@@ -88,9 +88,17 @@ jobs:
       - name: Smoke test - synthesize a wav with a bundled voice
         shell: pwsh
         run: |
-          & dist\reda-speak.exe --say-bundled 0 "$PWD\out.wav" "This is a test of the bundled voice."
-          if (-not (Test-Path out.wav)) { throw "no wav was produced" }
-          $wav = Get-Item out.wav
+          # A GUI-subsystem exe returns to PowerShell immediately, so wait on it
+          # explicitly and keep its own message.
+          $exe = (Resolve-Path 'dist\reda-speak.exe').Path
+          $wavPath = Join-Path $PWD 'out.wav'
+          $argline = '--say-bundled 0 "' + $wavPath + '" "This is a test of the bundled voice."'
+          $proc = Start-Process -FilePath $exe -ArgumentList $argline -NoNewWindow -Wait -PassThru -RedirectStandardOutput smoke.txt -RedirectStandardError smoke.err.txt
+          Get-Content smoke.txt -ErrorAction SilentlyContinue
+          Get-Content smoke.err.txt -ErrorAction SilentlyContinue
+          Write-Host "smoke exit code: $($proc.ExitCode)"
+          if (-not (Test-Path $wavPath)) { throw "no wav was produced (exit $($proc.ExitCode))" }
+          $wav = Get-Item $wavPath
           Write-Host ("wav bytes: {0:N0}" -f $wav.Length)
           if ($wav.Length -lt 20000) { throw "the wav is too small to be real speech" }
           Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value @("### bundled smoke test","", "- voices found: " + (Get-ChildItem dist\voices -Filter *.onnx).Count, "- wav bytes: $($wav.Length)")
