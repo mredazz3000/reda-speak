@@ -1,0 +1,48 @@
+name: piper build probe
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Clone piper1-gpl and patch it for onnxruntime 1.11.1
+        shell: pwsh
+        run: |
+          git clone --depth 1 https://github.com/OHF-Voice/piper1-gpl.git piper
+          python scripts/patch_libpiper.py piper/libpiper
+
+      - name: Get onnxruntime 1.11.1 (official, last release that targets Windows 7)
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri "https://github.com/microsoft/onnxruntime/releases/download/v1.11.1/onnxruntime-win-x64-1.11.1.zip" -OutFile ort.zip
+          Expand-Archive ort.zip -DestinationPath ortx
+
+      - name: Configure libpiper against onnxruntime 1.11.1
+        shell: pwsh
+        run: |
+          $ort = (Get-ChildItem -Path ortx -Directory | Select-Object -First 1).FullName
+          cmake -S piper/libpiper -B pbuild -A x64 "-DONNXRUNTIME_DIR=$ort"
+
+      - name: Build libpiper
+        shell: pwsh
+        run: |
+          cmake --build pbuild --config Release 2>&1 | Tee-Object -FilePath build.log
+          Get-ChildItem pbuild -Recurse -Filter *.dll | Select-Object FullName, Length
+          Get-ChildItem pbuild -Recurse -Filter *.exe | Select-Object FullName, Length
+
+      - name: Show the compiler errors
+        if: always()
+        shell: pwsh
+        run: |
+          if (Test-Path build.log) {
+            $errs = Select-String -Path build.log -Pattern "error C|error LNK|fatal error|CMake Error" | Select-Object -First 40
+            $errs | ForEach-Object { Write-Host $_.Line }
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value @("### libpiper vs onnxruntime 1.11.1","",'```',(($errs | ForEach-Object { $_.Line }) -join "`n"),'```')
+          }
