@@ -1,0 +1,101 @@
+name: voice candidates probe
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: windows-latest
+    steps:
+      - name: Download the released exe
+        shell: pwsh
+        run: |
+          $exe = "$env:RUNNER_TEMP\reda-speak.exe"
+          Invoke-WebRequest -Uri "https://github.com/mredazz3000/reda-speak/releases/download/v1.0.0/reda-speak.exe" -OutFile $exe
+          Write-Host "downloaded $((Get-Item $exe).Length) bytes"
+
+      - name: Baseline voices (before anything is installed)
+        shell: pwsh
+        run: |
+          $exe = "$env:RUNNER_TEMP\reda-speak.exe"
+          Start-Process -FilePath $exe -ArgumentList '--list-voices' -NoNewWindow -Wait -RedirectStandardOutput base.txt
+          Get-Content base.txt
+          Add-Content $env:GITHUB_STEP_SUMMARY -Value @("### baseline","",'```',(Get-Content base.txt -Raw).Trim(),'```')
+
+      - name: Install eSpeak NG from its official MSI
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri "https://github.com/espeak-ng/espeak-ng/releases/download/1.52.0/espeak-ng.msi" -OutFile "$env:RUNNER_TEMP\espeak-ng.msi"
+          $p = Start-Process msiexec -ArgumentList '/i',"$env:RUNNER_TEMP\espeak-ng.msi",'/qn','/norestart' -Wait -PassThru
+          Write-Host "msiexec exit: $($p.ExitCode)"
+          Write-Host "--- SAPI5 64-bit tokens ---"
+          Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\Speech\Voices\Tokens' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty PSChildName
+          Write-Host "--- SAPI5 32-bit tokens (what our exe reads) ---"
+          Get-ChildItem 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Speech\Voices\Tokens' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty PSChildName
+
+      - name: Voices after eSpeak NG
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $exe = "$env:RUNNER_TEMP\reda-speak.exe"
+          Start-Process -FilePath $exe -ArgumentList '--list-voices' -NoNewWindow -Wait -RedirectStandardOutput espeak.txt
+          Get-Content espeak.txt
+          Add-Content $env:GITHUB_STEP_SUMMARY -Value @("### after eSpeak NG","",'```',(Get-Content espeak.txt -Raw).Trim(),'```')
+
+      - name: Install Microsoft Speech Platform Zira Professional (free, en-US)
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          choco install msspeech-tts-en-us-zirapro -y --no-progress
+          Write-Host "--- Speech Server v11 tokens ---"
+          Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\Speech Server\v11.0\Voices\Tokens' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty PSChildName
+
+      - name: Voices after Speech Platform (documented expectation: not listed)
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $exe = "$env:RUNNER_TEMP\reda-speak.exe"
+          Start-Process -FilePath $exe -ArgumentList '--list-voices' -NoNewWindow -Wait -RedirectStandardOutput sp.txt
+          Get-Content sp.txt
+          Add-Content $env:GITHUB_STEP_SUMMARY -Value @("### after Speech Platform Zira","",'```',(Get-Content sp.txt -Raw).Trim(),'```')
+
+      - name: Copy the Speech Platform tokens into the SAPI5 32-bit view, then list again
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $src = 'HKLM:\SOFTWARE\Microsoft\Speech Server\v11.0\Voices\Tokens'
+          $dst = 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Speech\Voices\Tokens'
+          if (-not (Test-Path $dst)) { New-Item -Path $dst -Force | Out-Null }
+          Get-ChildItem $src -ErrorAction SilentlyContinue | ForEach-Object {
+            Copy-Item -Path $_.PSPath -Destination (Join-Path $dst $_.PSChildName) -Recurse -Force
+          }
+          $exe = "$env:RUNNER_TEMP\reda-speak.exe"
+          Start-Process -FilePath $exe -ArgumentList '--list-voices' -NoNewWindow -Wait -RedirectStandardOutput hack.txt
+          Get-Content hack.txt
+          Add-Content $env:GITHUB_STEP_SUMMARY -Value @("### after the registry copy into the 32-bit SAPI5 view","",'```',(Get-Content hack.txt -Raw).Trim(),'```')
+
+      - name: Can the 32-bit SAPI5 stack actually synthesize with it? (write a wav, no audio device needed)
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          @'
+          $ErrorActionPreference = "Stop"
+          Add-Type -AssemblyName System.Speech
+          $s = New-Object System.Speech.Synthesis.SpeechSynthesizer
+          foreach ($v in $s.GetInstalledVoices()) { Write-Host ("VOICE: " + $v.VoiceInfo.Name + " | " + $v.VoiceInfo.Culture) }
+          $names = $s.GetInstalledVoices() | ForEach-Object { $_.VoiceInfo.Name }
+          $zira = $names | Where-Object { $_ -match "Zira" } | Select-Object -First 1
+          if (-not $zira) { Write-Host "no Zira voice visible to the 32-bit SAPI5 stack"; exit 0 }
+          $s.SelectVoice($zira)
+          $out = Join-Path $env:TEMP "zira.wav"
+          $s.SetOutputToWaveFile($out)
+          $s.Speak("This is a test of the installed voice.")
+          $s.Dispose()
+          Write-Host ("WAV bytes: " + (Get-Item $out).Length)
+          '@ | Set-Content -Path probe32.ps1 -Encoding UTF8
+          & "$env:SystemRoot\SysWOW64\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File probe32.ps1
