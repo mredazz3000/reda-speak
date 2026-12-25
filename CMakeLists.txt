@@ -12,7 +12,10 @@ option(REDA_BUNDLED "Build with the bundled Piper voices" OFF)
 add_executable(reda-speak WIN32 src/main.cpp)
 
 # /utf-8 so the Arabic string literals in the source compile to the right UTF-16.
+# _WIN32_WINNT=0x0601: target Windows 7. MSVC's STL picks CreateFile2 and friends
+# when the target is Windows 8 or later, and those do not exist on Windows 7.
 target_compile_options(reda-speak PRIVATE /utf-8 /W3)
+target_compile_definitions(reda-speak PRIVATE _WIN32_WINNT=0x0601 WIN32_LEAN_AND_MEAN)
 target_link_libraries(reda-speak PRIVATE ole32 oleaut32 user32 gdi32 advapi32 winmm)
 
 if(REDA_BUNDLED)
