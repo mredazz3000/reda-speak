@@ -7,13 +7,44 @@ permissions:
   contents: write
 
 env:
-  TAG: v1.1.1
+  TAG: v1.1.2
 
 jobs:
   build:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Get the Windows 7 compatible CRT (14.44) and check it
+        shell: pwsh
+        run: |
+          # The toolchain's own redist DLLs are newer than 14.44 and import Windows 8
+          # entry points, so they cannot load on Windows 7 — that is exactly what
+          # shipped in v1.1.1. 14.44 is the last redistributable that supports
+          # Windows 7, and onnxruntime 1.11.1 links the dynamic CRT, so these DLLs
+          # have to travel inside the folder.
+          Invoke-WebRequest -Uri "https://aka.ms/vs/17/release/vc_redist.x64.exe" -OutFile vc_redist.x64.exe
+          New-Item -ItemType Directory -Force -Path layout | Out-Null
+          $layout = Start-Process -FilePath (Resolve-Path .\vc_redist.x64.exe) -ArgumentList '/layout', (Join-Path $PWD 'layout'), '/quiet' -Wait -PassThru
+          if ($layout.ExitCode -ne 0) { throw "vc_redist /layout failed with $($layout.ExitCode)" }
+          $msis = @(Get-ChildItem layout -Filter *.msi -Recurse)
+          if (-not $msis) { throw "no MSI payload found in the redistributable layout" }
+          New-Item -ItemType Directory -Force -Path crt\out, crt\pick | Out-Null
+          foreach ($msi in $msis) {
+            $proc = Start-Process msiexec.exe -ArgumentList '/a', $msi.FullName, '/qn', "TARGETDIR=$PWD\crt\out" -Wait -PassThru
+            if ($proc.ExitCode -ne 0) { throw "msiexec /a $($msi.Name) failed with $($proc.ExitCode)" }
+          }
+          foreach ($wanted in @("msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll", "vcruntime140.dll", "vcruntime140_1.dll")) {
+            $file = Get-ChildItem crt\out -Filter $wanted -Recurse | Select-Object -First 1
+            if (-not $file) { throw "$wanted is not in the redistributable payload" }
+            $version = $file.VersionInfo.FileVersion
+            Write-Host ("{0} {1}" -f $wanted, $version)
+            if ($version -notmatch '^14\.(\d+)\.') { throw "$wanted has an unexpected version '$version'" }
+            if ([int]$Matches[1] -gt 44) { throw "$wanted is 14.$($Matches[1]); anything newer than 14.44 will not load on Windows 7" }
+            Copy-Item $file.FullName "crt\pick\$wanted"
+          }
+          python scripts/check_win7_imports.py crt\pick
+          if ($LASTEXITCODE -ne 0) { throw "the CRT DLLs themselves import Windows 8 entry points" }
 
       - name: Clone libpiper and patch it for onnxruntime 1.11.1
         shell: pwsh
@@ -31,7 +62,10 @@ jobs:
         shell: pwsh
         run: |
           $ort = (Get-ChildItem -Path ortx -Directory | Select-Object -First 1).FullName
-          cmake -S piper/libpiper -B pbuild -A x64 "-DONNXRUNTIME_DIR=$ort"
+          # _WIN32_WINNT=0x0601 keeps MSVC's STL on the Windows 7 code paths.
+          # Without it piper.dll imports CreateFile2 and cannot load on Windows 7.
+          cmake -S piper/libpiper -B pbuild -A x64 "-DONNXRUNTIME_DIR=$ort" `
+            "-DCMAKE_C_FLAGS=/D_WIN32_WINNT=0x0601" "-DCMAKE_CXX_FLAGS=/D_WIN32_WINNT=0x0601"
           if ($LASTEXITCODE -ne 0) { throw "libpiper configure failed" }
           cmake --build pbuild --config Release
           if ($LASTEXITCODE -ne 0) { throw "libpiper build failed" }
@@ -78,17 +112,18 @@ jobs:
           Copy-Item pbuild\espeak_ng-install\share\espeak-ng-data dist\espeak-ng-data -Recurse
           Copy-Item COPYING, NOTICE.txt, README.md dist\
           # App-local VC runtime + UCRT, so the folder needs nothing installed.
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $vs = & $vswhere -latest -property installationPath
-          $crt = Get-ChildItem "$vs\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT\*.dll" -ErrorAction SilentlyContinue
-          if (-not $crt) { throw "no VC redist DLLs found under $vs" }
-          $crt | ForEach-Object { Copy-Item $_.FullName dist\ }
-          Write-Host ("CRT DLLs copied: " + (($crt | ForEach-Object { $_.Name }) -join ", "))
+          # The CRT is the 14.44 build fetched earlier, not the toolchain's own.
+          Copy-Item crt\pick\*.dll dist\
+          Get-ChildItem crt\pick | Select-Object Name, Length
           $sdkUcrt = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\Redist\*\ucrt\DLLs\x64\*.dll" -ErrorAction SilentlyContinue | Select-Object -First 60
           if ($sdkUcrt) { $sdkUcrt | ForEach-Object { Copy-Item $_.FullName dist\ } }
           foreach ($needed in @("msvcp140.dll", "vcruntime140.dll")) {
             if (-not (Test-Path (Join-Path "dist" $needed))) { throw "$needed is missing from the folder" }
           }
+          # Gate: every binary in the folder must load on Windows 7. A release that
+          # imports CreateFile2 or its friends fails here instead of on his laptop.
+          python scripts/check_win7_imports.py dist
+          if ($LASTEXITCODE -ne 0) { throw "a shipped binary imports a Windows 8+ entry point and cannot load on Windows 7" }
           Get-ChildItem dist | Select-Object Name, Length
           $total = (Get-ChildItem dist -Recurse -File | Measure-Object -Property Length -Sum).Sum
           Write-Host ("dist total: {0:N0} bytes" -f $total)
@@ -130,6 +165,6 @@ jobs:
           Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value @("### release","", "- zip bytes: $($zip.Length)", "- sha256: ``$hash``", "- tag: $env:TAG at $env:GITHUB_SHA")
           gh release view $env:TAG 2>$null
           if ($LASTEXITCODE -ne 0) {
-            gh release create $env:TAG --title "رضا $env:TAG — أصوات مدمجة" --notes "أصوات نيرال جوّه البرنامج (Piper) — صوتين إنجليزي أمريكي، بياناتهم ملكية عامة (LJ Speech و LibriVox). فك الضغط وشغّل reda-speak.exe من جوّه المجلد. Windows 7 64-bit أو أحدث. استخدم النسخة دي بدل v1.1.0."
+            gh release create $env:TAG --title "رضا $env:TAG — أصوات مدمجة" --notes "أصوات نيرال جوّه البرنامج (Piper) — صوتين إنجليزي أمريكي، بياناتهم ملكية عامة (LJ Speech و LibriVox). فك الضغط وشغّل reda-speak.exe من جوّه المجلد. Windows 7 SP1 64-bit أو أحدث: كل ملف في المجلد اتفحص ومفيش فيه أي دالة من ويندوز ٨. النسخة دي بدل v1.1.1."
           }
           gh release upload $env:TAG reda-speak-bundled.zip --clobber
