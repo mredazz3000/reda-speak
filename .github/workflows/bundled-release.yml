@@ -24,16 +24,25 @@ jobs:
           # Windows 7, and onnxruntime 1.11.1 links the dynamic CRT, so these DLLs
           # have to travel inside the folder.
           Invoke-WebRequest -Uri "https://aka.ms/vs/17/release/vc_redist.x64.exe" -OutFile vc_redist.x64.exe
-          # The redistributable is a Burn bundle with its payload in a CAB appended to
-          # the bootstrapper. /layout wrote nothing on the runner, so the CAB is cut
-          # out and expand.exe reads it directly.
+          # The redistributable is a Burn bundle whose payload is a CAB appended to the
+          # bootstrapper (/layout wrote nothing on the runner). That CAB holds the
+          # payload streams, and the x64 CRT sits inside one of them, itself a CAB.
           python scripts/carve_vc_redist.py vc_redist.x64.exe attached.cab
           if ($LASTEXITCODE -ne 0) { throw "could not carve the payload out of the redistributable" }
-          New-Item -ItemType Directory -Force -Path crt\raw, crt\pick | Out-Null
+          New-Item -ItemType Directory -Force -Path crt\raw, crt\inner, crt\pick | Out-Null
           expand attached.cab -F:* crt\raw | Out-Null
-          if (-not @(Get-ChildItem crt\raw -Filter *_amd64)) { throw "no x64 CRT files came out of the payload" }
+          Get-ChildItem crt\raw -File | ForEach-Object { Write-Host ("stream {0} {1}" -f $_.Name, $_.Length) }
+          foreach ($stream in @(Get-ChildItem crt\raw -File)) {
+            if ($stream.Length -lt 100000) { continue }
+            $target = Join-Path 'crt\inner' $stream.Name
+            New-Item -ItemType Directory -Force -Path $target | Out-Null
+            expand $stream.FullName -F:* $target 2>$null | Out-Null
+          }
+          $found = @(Get-ChildItem crt\inner -Recurse -Filter *_amd64 -ErrorAction SilentlyContinue)
+          if (-not $found) { throw "no x64 CRT files came out of the payload" }
+          Write-Host ("x64 CRT files: " + (($found | ForEach-Object { $_.Name }) -join ", "))
           foreach ($wanted in @("msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll", "vcruntime140.dll", "vcruntime140_1.dll")) {
-            $file = Get-Item (Join-Path 'crt\raw' ($wanted + '_amd64')) -ErrorAction SilentlyContinue
+            $file = Get-ChildItem crt\inner -Recurse -Filter ($wanted + '_amd64') -ErrorAction SilentlyContinue | Select-Object -First 1
             if (-not $file) { throw "$wanted is not in the redistributable payload" }
             $version = $file.VersionInfo.FileVersion
             Write-Host ("{0} {1}" -f $wanted, $version)
