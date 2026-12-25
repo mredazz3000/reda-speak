@@ -34,7 +34,7 @@ namespace {
 
 const wchar_t* const kAppTitle = L"رضا — انطق الإنجليزية";
 const wchar_t* const kRegKey = L"Software\\RedaSpeak";
-const wchar_t* const kVersion = L"1.1.1";
+const wchar_t* const kVersion = L"1.1.2";
 
 // Client area of the main window.
 const int kClientW = 700;
