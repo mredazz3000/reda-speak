@@ -11,7 +11,9 @@ env:
 
 jobs:
   build:
-    runs-on: windows-latest
+    # Pinned: the build must not change toolchain under us. windows-latest moved to
+    # Visual Studio 2026, which no longer compiles onnxruntime 1.11.1's headers.
+    runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
 
@@ -72,7 +74,8 @@ jobs:
           # _WIN32_WINNT=0x0601 keeps MSVC's STL on the Windows 7 code paths.
           # Without it piper.dll imports CreateFile2 and cannot load on Windows 7.
           cmake -S piper/libpiper -B pbuild -A x64 "-DONNXRUNTIME_DIR=$ort" `
-            "-DCMAKE_C_FLAGS=/D_WIN32_WINNT=0x0601" "-DCMAKE_CXX_FLAGS=/D_WIN32_WINNT=0x0601"
+            "-DCMAKE_C_FLAGS=/DWIN32 /D_WINDOWS /W3 /D_WIN32_WINNT=0x0601" `
+            "-DCMAKE_CXX_FLAGS=/DWIN32 /D_WINDOWS /W3 /GR /EHsc /D_WIN32_WINNT=0x0601"
           if ($LASTEXITCODE -ne 0) { throw "libpiper configure failed" }
           cmake --build pbuild --config Release
           if ($LASTEXITCODE -ne 0) { throw "libpiper build failed" }
