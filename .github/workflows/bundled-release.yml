@@ -24,24 +24,22 @@ jobs:
           # Windows 7, and onnxruntime 1.11.1 links the dynamic CRT, so these DLLs
           # have to travel inside the folder.
           Invoke-WebRequest -Uri "https://aka.ms/vs/17/release/vc_redist.x64.exe" -OutFile vc_redist.x64.exe
-          New-Item -ItemType Directory -Force -Path layout | Out-Null
-          $layout = Start-Process -FilePath (Resolve-Path .\vc_redist.x64.exe) -ArgumentList '/layout', (Join-Path $PWD 'layout'), '/quiet' -Wait -PassThru
-          if ($layout.ExitCode -ne 0) { throw "vc_redist /layout failed with $($layout.ExitCode)" }
-          $msis = @(Get-ChildItem layout -Filter *.msi -Recurse)
-          if (-not $msis) { throw "no MSI payload found in the redistributable layout" }
-          New-Item -ItemType Directory -Force -Path crt\out, crt\pick | Out-Null
-          foreach ($msi in $msis) {
-            $proc = Start-Process msiexec.exe -ArgumentList '/a', $msi.FullName, '/qn', "TARGETDIR=$PWD\crt\out" -Wait -PassThru
-            if ($proc.ExitCode -ne 0) { throw "msiexec /a $($msi.Name) failed with $($proc.ExitCode)" }
-          }
+          # The redistributable is a Burn bundle with its payload in a CAB appended to
+          # the bootstrapper. /layout wrote nothing on the runner, so the CAB is cut
+          # out and expand.exe reads it directly.
+          python scripts/carve_vc_redist.py vc_redist.x64.exe attached.cab
+          if ($LASTEXITCODE -ne 0) { throw "could not carve the payload out of the redistributable" }
+          New-Item -ItemType Directory -Force -Path crt\raw, crt\pick | Out-Null
+          expand attached.cab -F:* crt\raw | Out-Null
+          if (-not @(Get-ChildItem crt\raw -Filter *_amd64)) { throw "no x64 CRT files came out of the payload" }
           foreach ($wanted in @("msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll", "vcruntime140.dll", "vcruntime140_1.dll")) {
-            $file = Get-ChildItem crt\out -Filter $wanted -Recurse | Select-Object -First 1
+            $file = Get-Item (Join-Path 'crt\raw' ($wanted + '_amd64')) -ErrorAction SilentlyContinue
             if (-not $file) { throw "$wanted is not in the redistributable payload" }
             $version = $file.VersionInfo.FileVersion
             Write-Host ("{0} {1}" -f $wanted, $version)
             if ($version -notmatch '^14\.(\d+)\.') { throw "$wanted has an unexpected version '$version'" }
             if ([int]$Matches[1] -gt 44) { throw "$wanted is 14.$($Matches[1]); anything newer than 14.44 will not load on Windows 7" }
-            Copy-Item $file.FullName "crt\pick\$wanted"
+            Copy-Item $file.FullName (Join-Path 'crt\pick' $wanted)
           }
           python scripts/check_win7_imports.py crt\pick
           if ($LASTEXITCODE -ne 0) { throw "the CRT DLLs themselves import Windows 8 entry points" }
