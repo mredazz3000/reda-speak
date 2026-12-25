@@ -1,0 +1,168 @@
+name: Bundled voices release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  TAG: v1.1.2
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Get the Windows 7 compatible CRT (14.44) and check it
+        shell: pwsh
+        run: |
+          # The toolchain's own redist DLLs are newer than 14.44 and import Windows 8
+          # entry points, so they cannot load on Windows 7 — that is exactly what
+          # shipped in v1.1.1. 14.44 is the last redistributable that supports
+          # Windows 7, and onnxruntime 1.11.1 links the dynamic CRT, so these DLLs
+          # have to travel inside the folder.
+          Invoke-WebRequest -Uri "https://aka.ms/vs/17/release/vc_redist.x64.exe" -OutFile vc_redist.x64.exe
+          # The redistributable is a Burn bundle with its payload in a CAB appended to
+          # the bootstrapper. /layout wrote nothing on the runner, so the CAB is cut
+          # out and expand.exe reads it directly.
+          python scripts/carve_vc_redist.py vc_redist.x64.exe attached.cab
+          if ($LASTEXITCODE -ne 0) { throw "could not carve the payload out of the redistributable" }
+          New-Item -ItemType Directory -Force -Path crt\raw, crt\pick | Out-Null
+          expand attached.cab -F:* crt\raw | Out-Null
+          if (-not @(Get-ChildItem crt\raw -Filter *_amd64)) { throw "no x64 CRT files came out of the payload" }
+          foreach ($wanted in @("msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll", "vcruntime140.dll", "vcruntime140_1.dll")) {
+            $file = Get-Item (Join-Path 'crt\raw' ($wanted + '_amd64')) -ErrorAction SilentlyContinue
+            if (-not $file) { throw "$wanted is not in the redistributable payload" }
+            $version = $file.VersionInfo.FileVersion
+            Write-Host ("{0} {1}" -f $wanted, $version)
+            if ($version -notmatch '^14\.(\d+)\.') { throw "$wanted has an unexpected version '$version'" }
+            if ([int]$Matches[1] -gt 44) { throw "$wanted is 14.$($Matches[1]); anything newer than 14.44 will not load on Windows 7" }
+            Copy-Item $file.FullName (Join-Path 'crt\pick' $wanted)
+          }
+          python scripts/check_win7_imports.py crt\pick
+          if ($LASTEXITCODE -ne 0) { throw "the CRT DLLs themselves import Windows 8 entry points" }
+
+      - name: Clone libpiper and patch it for onnxruntime 1.11.1
+        shell: pwsh
+        run: |
+          git clone --depth 1 https://github.com/OHF-Voice/piper1-gpl.git piper
+          python scripts/patch_libpiper.py piper/libpiper
+
+      - name: Get onnxruntime 1.11.1 (official, last release that runs on Windows 7)
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri "https://github.com/microsoft/onnxruntime/releases/download/v1.11.1/onnxruntime-win-x64-1.11.1.zip" -OutFile ort.zip
+          Expand-Archive ort.zip -DestinationPath ortx
+
+      - name: Build libpiper
+        shell: pwsh
+        run: |
+          $ort = (Get-ChildItem -Path ortx -Directory | Select-Object -First 1).FullName
+          # _WIN32_WINNT=0x0601 keeps MSVC's STL on the Windows 7 code paths.
+          # Without it piper.dll imports CreateFile2 and cannot load on Windows 7.
+          cmake -S piper/libpiper -B pbuild -A x64 "-DONNXRUNTIME_DIR=$ort" `
+            "-DCMAKE_C_FLAGS=/D_WIN32_WINNT=0x0601" "-DCMAKE_CXX_FLAGS=/D_WIN32_WINNT=0x0601"
+          if ($LASTEXITCODE -ne 0) { throw "libpiper configure failed" }
+          cmake --build pbuild --config Release
+          if ($LASTEXITCODE -ne 0) { throw "libpiper build failed" }
+          # No cmake --install: its rules fail here, and the build tree has
+          # everything we need (Release\*.lib, Release\*.dll, espeak data).
+          Get-ChildItem pbuild\Release -Include *.lib,*.dll,*.exe -Recurse | Select-Object Name, Length
+          Get-ChildItem pbuild\espeak_ng-install\share -ErrorAction SilentlyContinue | Select-Object Name
+          exit 0
+
+      - name: Build رضا with the bundled engine (x64)
+        shell: pwsh
+        run: |
+          cmake -S . -B bbuild -A x64 -DREDA_BUNDLED=ON "-DPIPER_INCLUDE_DIR=$PWD/piper/libpiper/include" "-DPIPER_LIB_DIR=$PWD/pbuild/Release"
+          if ($LASTEXITCODE -ne 0) { throw "app configure failed" }
+          cmake --build bbuild --config Release
+          if ($LASTEXITCODE -ne 0) { throw "app build failed" }
+          exit 0
+
+      - name: Get two public-domain US voices
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist\voices | Out-Null
+          $base = "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US"
+          # Only voices whose MODEL_CARD states a public-domain dataset trained
+          # from scratch. lessac (Blizzard 2013, research-only), ryan
+          # (CC BY-NC-SA) and amy (no licence stated) are not redistributable.
+          $voices = @(
+            @{ dir = "ljspeech/medium"; name = "en_US-ljspeech-medium" },
+            @{ dir = "norman/medium";   name = "en_US-norman-medium" }
+          )
+          foreach ($v in $voices) {
+            Invoke-WebRequest -Uri "$base/$($v.dir)/$($v.name).onnx" -OutFile "dist\voices\$($v.name).onnx"
+            Invoke-WebRequest -Uri "$base/$($v.dir)/$($v.name).onnx.json" -OutFile "dist\voices\$($v.name).onnx.json"
+            Invoke-WebRequest -Uri "$base/$($v.dir)/MODEL_CARD" -OutFile "dist\voices\$($v.name).MODEL_CARD" -ErrorAction SilentlyContinue
+          }
+          Get-ChildItem dist\voices | Select-Object Name, Length
+
+      - name: Assemble the folder
+        shell: pwsh
+        run: |
+          Copy-Item bbuild\Release\reda-speak.exe dist\
+          Copy-Item pbuild\Release\*.dll dist\ -ErrorAction SilentlyContinue
+          Copy-Item (Get-ChildItem -Path ortx -Recurse -Filter onnxruntime.dll | Select-Object -First 1).FullName dist\
+          Copy-Item pbuild\espeak_ng-install\share\espeak-ng-data dist\espeak-ng-data -Recurse
+          Copy-Item COPYING, NOTICE.txt, README.md dist\
+          # App-local VC runtime + UCRT, so the folder needs nothing installed.
+          # The CRT is the 14.44 build fetched earlier, not the toolchain's own.
+          Copy-Item crt\pick\*.dll dist\
+          Get-ChildItem crt\pick | Select-Object Name, Length
+          $sdkUcrt = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\Redist\*\ucrt\DLLs\x64\*.dll" -ErrorAction SilentlyContinue | Select-Object -First 60
+          if ($sdkUcrt) { $sdkUcrt | ForEach-Object { Copy-Item $_.FullName dist\ } }
+          foreach ($needed in @("msvcp140.dll", "vcruntime140.dll")) {
+            if (-not (Test-Path (Join-Path "dist" $needed))) { throw "$needed is missing from the folder" }
+          }
+          # Gate: every binary in the folder must load on Windows 7. A release that
+          # imports CreateFile2 or its friends fails here instead of on his laptop.
+          python scripts/check_win7_imports.py dist
+          if ($LASTEXITCODE -ne 0) { throw "a shipped binary imports a Windows 8+ entry point and cannot load on Windows 7" }
+          Get-ChildItem dist | Select-Object Name, Length
+          $total = (Get-ChildItem dist -Recurse -File | Measure-Object -Property Length -Sum).Sum
+          Write-Host ("dist total: {0:N0} bytes" -f $total)
+
+      - name: Smoke test - synthesize a wav with every bundled voice
+        shell: pwsh
+        run: |
+          # A GUI-subsystem exe returns to PowerShell immediately, so wait on it
+          # explicitly and keep its own message.
+          $exe = (Resolve-Path 'dist\reda-speak.exe').Path
+          $models = @(Get-ChildItem dist\voices -Filter *.onnx | Sort-Object Name)
+          if ($models.Count -ne 2) { throw "expected 2 bundled voices, found $($models.Count)" }
+          $lines = @("### bundled smoke test", "", "- voices found: " + $models.Count)
+          for ($i = 0; $i -lt $models.Count; $i++) {
+            $wavPath = Join-Path $PWD ("out-{0}.wav" -f $i)
+            $argline = '--say-bundled ' + $i + ' "' + $wavPath + '" "This is a test of the bundled voice."'
+            $proc = Start-Process -FilePath $exe -ArgumentList $argline -NoNewWindow -Wait -PassThru -RedirectStandardOutput ("smoke-{0}.txt" -f $i) -RedirectStandardError ("smoke-{0}.err.txt" -f $i)
+            Get-Content ("smoke-{0}.txt" -f $i) -ErrorAction SilentlyContinue
+            Get-Content ("smoke-{0}.err.txt" -f $i) -ErrorAction SilentlyContinue
+            Write-Host ("voice {0} ({1}) exit code: {2}" -f $i, $models[$i].Name, $proc.ExitCode)
+            if (-not (Test-Path $wavPath)) { throw ("voice {0} produced no wav (exit {1})" -f $models[$i].Name, $proc.ExitCode) }
+            $wav = Get-Item $wavPath
+            Write-Host ("wav bytes for {0}: {1:N0}" -f $models[$i].Name, $wav.Length)
+            if ($wav.Length -lt 20000) { throw ("the wav from {0} is too small to be real speech" -f $models[$i].Name) }
+            $lines += ("- wav {0}: {1} bytes" -f $models[$i].Name, $wav.Length)
+          }
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $lines
+
+      - name: Zip, hash, publish
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          Compress-Archive -Path dist\* -DestinationPath reda-speak-bundled.zip -Force
+          $zip = Get-Item reda-speak-bundled.zip
+          $hash = (Get-FileHash reda-speak-bundled.zip -Algorithm SHA256).Hash.ToLower()
+          Write-Host ("zip: {0:N0} bytes" -f $zip.Length)
+          Write-Host ("sha256: $hash")
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value @("### release","", "- zip bytes: $($zip.Length)", "- sha256: ``$hash``", "- tag: $env:TAG at $env:GITHUB_SHA")
+          gh release view $env:TAG 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $env:TAG --title "رضا $env:TAG — أصوات مدمجة" --notes "أصوات نيرال جوّه البرنامج (Piper) — صوتين إنجليزي أمريكي، بياناتهم ملكية عامة (LJ Speech و LibriVox). فك الضغط وشغّل reda-speak.exe من جوّه المجلد. Windows 7 SP1 64-bit أو أحدث: كل ملف في المجلد اتفحص ومفيش فيه أي دالة من ويندوز ٨. النسخة دي بدل v1.1.1."
+          }
+          gh release upload $env:TAG reda-speak-bundled.zip --clobber
